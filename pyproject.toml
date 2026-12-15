@@ -1,10 +1,12 @@
 [project]
-name = "claude-mcp-tool"
+name = "mcp-capture"
 version = "0.1.0"
-description = "Add your description here"
+description = "OKF capture server: saves conversations for review in the OKF app"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "fastmcp>=2.10",
+    "upstash-redis>=1.1",
     "httpx>=0.28.1",
-    "mcp[cli]>=1.28.1",
+    "python-dotenv>=1.0",
 ]
