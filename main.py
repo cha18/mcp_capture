@@ -96,9 +96,9 @@ def save_capture(title: str, content: str, tags: list[str] | None = None, source
         "capture_id": capture_id,
         "message": (
             f"Saved '{title}' ({len(content):,} characters). "
-            + ("Extraction has started; proposals will appear in the OKF app's Review tab in a few minutes."
+            + ("Extraction has started; the project will appear on the OKF app home page with a Needs review pill in a few minutes."
                if started else
-               "It will be extracted by the next worker run; proposals will then appear in the OKF app's Review tab.")
+               "It will be extracted by the next worker run; the project will then appear on the OKF app home page with a Needs review pill.")
         ),
     }
 
