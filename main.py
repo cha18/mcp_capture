@@ -120,6 +120,12 @@ def capture_conversation(
     Use this when the user asks to save, capture or remember the conversation (e.g. "save this", "save this
     conversation"). The record is turned into one-line facts and note updates that the user reviews in the OKF
     app before anything enters the knowledge base, so be thorough: detail that is left out cannot be recovered.
+
+    Keep the record out of the main chat when you can: if you can start a subagent that inherits this
+    conversation (e.g. Claude Code's Agent tool with subagent_type "fork"), do not call this tool yourself.
+    Delegate instead: ask the subagent to write the record, call this tool once, and reply with only
+    "Saved '<title>' (<capture_id>)". Never delegate to a fresh subagent that cannot see the conversation.
+    If no such subagent is available, call this tool directly.
     """
     return save_capture(title, content, tags, source="claude")
 
