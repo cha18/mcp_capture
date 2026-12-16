@@ -160,6 +160,9 @@ def okf_vault_context(
 class CaptureFact(BaseModel):
     text: str | None = Field(None, description=(
         "ONE self-contained claim (understandable later without the conversation). Required except for remove/complete."))
+    headline: str | None = Field(None, description=(
+        "2-5 words naming what this fact is about, so the user can scan reviews quickly, e.g. 'DSS nomination "
+        "deadline'. Not a sentence."))
     op: Literal["add", "edit", "remove", "complete"] = Field("add", description=(
         "add a new fact; edit / remove / complete an existing fact given by fact_id (only when the conversation "
         "changes it, says it is no longer true, or a task is done)"))
@@ -192,7 +195,7 @@ def _flatten(topics: list[CaptureTopic]) -> list[dict]:
             out.append({
                 "op": f.op, "project": t.project, "project_title": t.project_title, "block_id": f.fact_id,
                 "text": f.text, "task": f.task, "when": f.when, "trigger": f.waiting_for, "priority": f.priority,
-                "docs": t.notes, "group": t.topic, "kind": f.kind, "basis": "inferred" if f.inferred else "stated",
+                "docs": t.notes, "group": t.topic, "headline": f.headline, "kind": f.kind, "basis": "inferred" if f.inferred else "stated",
                 "why": "from the conversation", "confidence": "high",
             })
     return out
