@@ -1,8 +1,11 @@
 """OKF capture server (FastMCP).
 
-One tool, capture_conversation: stores a full, detailed record of a conversation for the OKF knowledge base
-and starts the worker (GitHub Actions) to turn it into proposals for review. Nothing is written to the
-knowledge base directly; every change is reviewed in the OKF app first.
+Two tools:
+- okf_vault_context: what the knowledge base already holds (projects, notes, related facts), read from the index
+  the OKF worker keeps in the store.
+- capture_conversation: saves the conversation as facts grouped by topic (extracted by the chat itself, so the
+  worker needs no model call to extract them) and starts the worker, which files them and writes the notes.
+  Nothing is written to the vault from here.
 
 Environment:
   UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN   the OKF store
@@ -22,7 +25,9 @@ from datetime import datetime, timezone
 import httpx
 from dotenv import load_dotenv
 from fastmcp import FastMCP
-from pydantic import Field
+from typing import Literal
+
+from pydantic import BaseModel, Field
 from upstash_redis import Redis
 
 load_dotenv()
@@ -30,6 +35,7 @@ load_dotenv()
 MAX_TITLE = 200
 MAX_CONTENT = 200_000
 MAX_TAGS = 8
+MAX_FACTS = 400
 
 mcp = FastMCP("OKF Capture")
 _redis: Redis | None = None
@@ -65,13 +71,16 @@ def _start_worker(capture_id: str) -> bool:
         return False
 
 
-def save_capture(title: str, content: str, tags: list[str] | None = None, source: str = "claude") -> dict:
+def save_capture(title: str, content: str, tags: list[str] | None = None, source: str = "claude",
+                 facts: list[dict] | None = None) -> dict:
     title = " ".join((title or "").split())[:MAX_TITLE] or "Untitled conversation"
     content = (content or "").strip()
     if not content:
         return {"status": "error", "error": "content is empty"}
     if len(content) > MAX_CONTENT:
         return {"status": "error", "error": f"content is longer than {MAX_CONTENT} characters; split it into two captures"}
+    if facts is not None and len(facts) > MAX_FACTS:
+        return {"status": "error", "error": f"more than {MAX_FACTS} facts; split it into two captures"}
     clean_tags = [t for t in (_slug(t) for t in (tags or [])) if t][:MAX_TAGS]
 
     capture_id = f"cap_{uuid.uuid4().hex[:8]}"
@@ -83,6 +92,8 @@ def save_capture(title: str, content: str, tags: list[str] | None = None, source
         "source": source[:40],
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if facts is not None:
+        record["facts"] = facts
     try:
         store = _store()
         store.set(f"capture:{capture_id}", json.dumps(record))
@@ -91,43 +102,151 @@ def save_capture(title: str, content: str, tags: list[str] | None = None, source
         return {"status": "error", "error": f"could not save the capture: {type(e).__name__}"}
 
     started = _start_worker(capture_id)
+    what = f"{len(facts)} facts" if facts is not None else f"{len(content):,} characters"
     return {
         "status": "success",
         "capture_id": capture_id,
         "message": (
-            f"Saved '{title}' ({len(content):,} characters). "
-            + ("Extraction has started; the project will appear on the OKF app home page with a Needs review pill in a few minutes."
+            f"Saved '{title}' ({what}). "
+            + ("Processing has started; it will appear on the OKF app home page in a few minutes."
                if started else
-               "It will be extracted by the next worker run; the project will then appear on the OKF app home page with a Needs review pill.")
+               "It will be processed by the next worker run, then appear on the OKF app home page.")
         ),
     }
+
+
+# ---------------- what already exists (the chat cannot see the vault) ----------------
+
+MAX_CONTEXT_FACT_CHARS = 6000
+
+
+def vault_context(about: str) -> dict:
+    try:
+        raw = _store().get("vault:index")
+    except Exception as e:
+        return {"status": "error", "error": f"could not read the knowledge base index: {type(e).__name__}"}
+    index = json.loads(raw) if raw else {"projects": [], "docs": [], "facts": []}
+    words = {w for w in re.findall(r"[a-z0-9]+", (about or "").lower()) if len(w) > 3}
+    scored = sorted(index["facts"], key=lambda f: -sum(w in f"{f[1]} {f[2]}".lower() for w in words))
+    lines, total = [], 0
+    for fid, project, text, docs in scored:
+        line = f"{fid} | {project} | {text} | {', '.join(docs)}"
+        if total + len(line) > MAX_CONTEXT_FACT_CHARS:
+            continue
+        lines.append(line)
+        total += len(line)
+    return {
+        "status": "success",
+        "projects": [f"{slug}: {title}" for slug, title in index["projects"]] or ["(none yet)"],
+        "notes": index["docs"] or ["(none yet)"],
+        "existing_facts": lines or ["(none yet)"],
+        "existing_facts_note": (f"{len(lines)} of {len(index['facts'])} facts, the most relevant to the topic. "
+                                "Format: id | project | text | notes."),
+    }
+
+
+@mcp.tool()
+def okf_vault_context(
+    about: str = Field(description="A few words naming what the conversation covered, e.g. 'UCL tech societies committee roles'."),
+) -> dict:
+    """What the user's OKF knowledge base already holds: projects, notes, and the existing facts most related to
+    `about`. Call this once before capture_conversation so you can reuse projects and notes, avoid repeating facts,
+    and update or remove existing facts by id."""
+    return vault_context(about)
+
+
+# ---------------- saving ----------------
+
+class CaptureFact(BaseModel):
+    text: str | None = Field(None, description=(
+        "ONE self-contained claim (understandable later without the conversation). Required except for remove/complete."))
+    op: Literal["add", "edit", "remove", "complete"] = Field("add", description=(
+        "add a new fact; edit / remove / complete an existing fact given by fact_id (only when the conversation "
+        "changes it, says it is no longer true, or a task is done)"))
+    fact_id: str | None = Field(None, description="id of the existing fact, from okf_vault_context, for edit/remove/complete")
+    kind: Literal["premise", "detail"] = Field("detail", description=(
+        "premise: about the user's identity, goals, decisions, constraints, preferences or commitments, or what a "
+        "project fundamentally is about. detail: everything else, including most tasks"))
+    inferred: bool = Field(False, description="true if the conversation does not actually say this and you concluded it")
+    task: bool = Field(False, description="true if this is an action the user should take (imperative wording)")
+    when: str | None = Field(None, description="tasks: check-from date YYYY, YYYY-MM, YYYY-MM-DD or YYYY-spring/summer/autumn/winter")
+    waiting_for: str | None = Field(None, description="tasks: the event being waited for, if no date is known")
+    priority: Literal["high", "medium", "low"] | None = None
+
+
+class CaptureTopic(BaseModel):
+    topic: str = Field(description="Short, specific heading for this group of facts (1-5 words), e.g. 'ARC Computing Club'.")
+    project: str = Field(description="kebab-case project slug: an existing one from okf_vault_context, or a new one")
+    project_title: str | None = Field(None, description="human title, only when the project is new")
+    notes: list[str] = Field(description=(
+        "1-2 note paths (lowercase kebab-case, no .md) that should present these facts. Reuse existing notes "
+        "where they fit. A project has a few substantial notes (usually 3-5, e.g. <area>/<project>/overview, "
+        ".../opportunities, .../tactics, .../timeline), not one per topic and not everything in one note."))
+    facts: list[CaptureFact]
+
+
+def _flatten(topics: list[CaptureTopic]) -> list[dict]:
+    out = []
+    for t in topics:
+        for f in t.facts:
+            out.append({
+                "op": f.op, "project": t.project, "project_title": t.project_title, "block_id": f.fact_id,
+                "text": f.text, "task": f.task, "when": f.when, "trigger": f.waiting_for, "priority": f.priority,
+                "docs": t.notes, "group": t.topic, "kind": f.kind, "basis": "inferred" if f.inferred else "stated",
+                "why": "from the conversation", "confidence": "high",
+            })
+    return out
+
+
+def _render(topics: list[CaptureTopic]) -> str:
+    """The saved conversation, as readable markdown: one section per topic."""
+    parts = []
+    for t in topics:
+        lines = [f"## {t.topic}", ""]
+        for f in t.facts:
+            label = {"edit": "Updated: ", "remove": "No longer true: ", "complete": "Done: "}.get(f.op, "")
+            body = f.text or f.fact_id or ""
+            if f.task:
+                timing = f" (from {f.when})" if f.when else (f" (waiting for {f.waiting_for})" if f.waiting_for else "")
+                lines.append(f"- [{'x' if f.op == 'complete' else ' '}] {label}{body}{timing}")
+            else:
+                lines.append(f"- {label}{body}{' (inferred)' if f.inferred else ''}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
 
 
 @mcp.tool()
 def capture_conversation(
     title: str = Field(description="Short, specific title for what the conversation covered, e.g. 'UCL societies for committee roles'."),
-    content: str = Field(description=(
-        "A complete, detailed record of the conversation as structured markdown (## headings per topic, bullets). "
-        "NOT a summary: include every fact, name, number, price, date and deadline; every decision and the reasons "
-        "for it; options considered and why they were rejected; constraints and preferences; plans and tasks with "
-        "their timing or the event they wait for; and open questions. Keep qualifiers exactly ('about March to early "
-        "June'). Leave out pleasantries and talk about the conversation itself. There is no length limit."
-    )),
+    topics: list[CaptureTopic] = Field(default_factory=list, description=(
+        "EVERYTHING worth keeping from the conversation, as facts grouped by topic. This is the only record kept, "
+        "so it must be complete and in depth, NOT a summary: every fact, name, number, price, date and deadline; "
+        "every decision AND its reasons; options considered and why they were rejected; constraints and "
+        "preferences; insights, explanations and how ideas connect; plans and tasks with their timing or the event "
+        "they wait for; and open questions. One claim per fact (split lists); a reason may be its own fact. Keep "
+        "qualifiers exactly ('about March to early June'). Facts about the user in the first person ('I prefer "
+        "...'), other people by name, general knowledge with no personal subject. Leave out pleasantries and talk "
+        "about saving or about the conversation itself. There is no length limit.")),
     tags: list[str] = Field(default_factory=list, description="2-6 short topic tags, e.g. ['ucl', 'friendship']."),
+    content: str | None = Field(None, description=(
+        "Only if you cannot provide `topics`: a complete, detailed markdown record of the conversation instead.")),
 ) -> dict:
     """Save this conversation to the user's OKF knowledge base.
 
     Use this when the user asks to save, capture or remember the conversation (e.g. "save this", "save this
-    conversation"). The record is turned into one-line facts and note updates that the user reviews in the OKF
-    app before anything enters the knowledge base, so be thorough: detail that is left out cannot be recovered.
+    conversation"). First call okf_vault_context, then call this once with the facts grouped by topic. Details are
+    added automatically; core (premise) facts, inferred facts and changes to existing facts are reviewed by the user.
+    Readable notes are written from the facts afterwards, so be thorough: detail that is left out cannot be recovered.
 
-    Keep the record out of the main chat when you can: if you can start a subagent that inherits this
-    conversation (e.g. Claude Code's Agent tool with subagent_type "fork"), do not call this tool yourself.
-    Delegate instead: ask the subagent to write the record, call this tool once, and reply with only
+    Keep this work out of the main chat when you can: if you can start a subagent that inherits this
+    conversation (e.g. Claude Code's Agent tool with subagent_type "fork"), do not call these tools yourself.
+    Delegate instead: ask the subagent to call okf_vault_context, then this tool once, and reply with only
     "Saved '<title>' (<capture_id>)". Never delegate to a fresh subagent that cannot see the conversation.
-    If no such subagent is available, call this tool directly.
+    If no such subagent is available, call the tools directly.
     """
-    return save_capture(title, content, tags, source="claude")
+    if topics:
+        return save_capture(title, _render(topics), tags, source="claude", facts=_flatten(topics))
+    return save_capture(title, content or "", tags, source="claude")
 
 
 if __name__ == "__main__":
