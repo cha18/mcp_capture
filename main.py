@@ -167,6 +167,11 @@ class CaptureFact(BaseModel):
         "add a new fact; edit / remove / complete an existing fact given by fact_id (only when the conversation "
         "changes it, says it is no longer true, or a task is done)"))
     fact_id: str | None = Field(None, description="id of the existing fact, from okf_vault_context, for edit/remove/complete")
+    review: bool = Field(description=(
+        "Your call on whether the user should check this fact before it is added. true: anything you are not certain "
+        "of, inferred, sensitive, a core belief, goal or decision, or something you may have misunderstood. false: "
+        "blunt, plainly stated facts safe to add as they are (names, prices, dates, times, places, plain details). "
+        "Tasks and changes to existing facts are always reviewed."))
     kind: Literal["premise", "detail"] = Field("detail", description=(
         "premise: about the user's identity, goals, decisions, constraints, preferences or commitments, or what a "
         "project fundamentally is about. detail: everything else, including most tasks"))
@@ -196,6 +201,7 @@ def _flatten(topics: list[CaptureTopic]) -> list[dict]:
                 "op": f.op, "project": t.project, "project_title": t.project_title, "block_id": f.fact_id,
                 "text": f.text, "task": f.task, "when": f.when, "trigger": f.waiting_for, "priority": f.priority,
                 "docs": t.notes, "group": t.topic, "headline": f.headline, "kind": f.kind, "basis": "inferred" if f.inferred else "stated",
+                "review": f.review,
                 "why": "from the conversation", "confidence": "high",
             })
     return out
@@ -244,8 +250,9 @@ def capture_conversation(
     """Save this conversation to the user's OKF knowledge base.
 
     Use this when the user asks to save, capture or remember the conversation (e.g. "save this", "save this
-    conversation"). First call okf_vault_context, then call this once with the facts grouped by topic. Details are
-    added automatically; core (premise) facts, inferred facts and changes to existing facts are reviewed by the user.
+    conversation"). First call okf_vault_context, then call this once with the facts grouped by topic. You curate:
+    mark each fact `review` true or false. Facts you mark false are added automatically; the rest (and every task or
+    change to an existing fact) are reviewed by the user.
     Readable notes are written from the facts afterwards, so be thorough: detail that is left out cannot be recovered.
 
     Keep this work out of the main chat when you can: if you can start a subagent that inherits this
