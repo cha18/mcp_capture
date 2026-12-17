@@ -227,8 +227,11 @@ def capture_conversation(
         "every decision AND its reasons; options considered and why they were rejected; constraints and "
         "preferences; insights, explanations and how ideas connect; plans and tasks with their timing or the event "
         "they wait for; and open questions. One claim per fact (split lists); a reason may be its own fact. Keep "
-        "qualifiers exactly ('about March to early June'). Facts about the user in the first person ('I prefer "
-        "...'), other people by name, general knowledge with no personal subject. Leave out pleasantries and talk "
+        "qualifiers exactly ('about March to early June'). Write impersonally: never refer to the user (no 'I', 'my', 'the user', "
+        "'he', 'she'); use passive or impersonal forms ('Desks must be moved to create space', 'Strangers cannot be "
+        "approached cold', 'Low-commitment societies are preferred first'), labels for goals and decisions ('Goal: ...', "
+        "'Decision: ...') and noun phrases for who the user is ('Second-year Computer Science undergraduate at UCL'). "
+        "Other people by name; general knowledge as plain statements. Leave out pleasantries and talk "
         "about saving or about the conversation itself. There is no length limit.")),
     tags: list[str] = Field(default_factory=list, description="2-6 short topic tags, e.g. ['ucl', 'friendship']."),
     content: str | None = Field(None, description=(
