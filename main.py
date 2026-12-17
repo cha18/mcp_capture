@@ -89,7 +89,7 @@ def save_capture(title: str, content: str, tags: list[str] | None = None, source
         "title": title,
         "content": content,
         "tags": clean_tags,
-        "source": source[:40],
+        "source": source[:80],
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     if facts is not None:
@@ -233,6 +233,10 @@ def capture_conversation(
     tags: list[str] = Field(default_factory=list, description="2-6 short topic tags, e.g. ['ucl', 'friendship']."),
     content: str | None = Field(None, description=(
         "Only if you cannot provide `topics`: a complete, detailed markdown record of the conversation instead.")),
+    chat: str | None = Field(None, description=(
+        "Which chat this came from, so the user can find it again: the chat's name as it appears in their chat list "
+        "if you know it, otherwise a short recognisable description of the conversation; then the app. "
+        "E.g. 'Brainstorming UCL societies · claude.ai' or 'OKF review UI fixes · Claude Code'.")),
 ) -> dict:
     """Save this conversation to the user's OKF knowledge base.
 
@@ -247,9 +251,10 @@ def capture_conversation(
     "Saved '<title>' (<capture_id>)". Never delegate to a fresh subagent that cannot see the conversation.
     If no such subagent is available, call the tools directly.
     """
+    source = " ".join((chat or "").split())[:80] or "claude"
     if topics:
-        return save_capture(title, _render(topics), tags, source="claude", facts=_flatten(topics))
-    return save_capture(title, content or "", tags, source="claude")
+        return save_capture(title, _render(topics), tags, source=source, facts=_flatten(topics))
+    return save_capture(title, content or "", tags, source=source)
 
 
 if __name__ == "__main__":
