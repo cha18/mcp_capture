@@ -3,8 +3,9 @@
 Two tools:
 - okf_vault_context: what the knowledge base already holds (projects, notes, related facts), read from the index
   the OKF worker keeps in the store.
-- capture_conversation: saves the conversation as facts grouped by topic (extracted by the chat itself, so the
-  worker needs no model call to extract them) and starts the worker, which files them and writes the notes.
+- capture_conversation: saves the conversation as typed, linked facts grouped by topic (extracted by the chat itself,
+  so the worker needs no model call to extract them) and starts the worker, which files them; each project's
+  document is rendered from its facts and links.
   Nothing is written to the vault from here.
 
 Environment:
@@ -118,6 +119,7 @@ def save_capture(title: str, content: str, tags: list[str] | None = None, source
 # ---------------- what already exists (the chat cannot see the vault) ----------------
 
 MAX_CONTEXT_FACT_CHARS = 6000
+MAX_OUTLINE_CHARS = 9000
 
 
 def vault_context(about: str) -> dict:
@@ -135,6 +137,25 @@ def vault_context(about: str) -> dict:
             continue
         lines.append(line)
         total += len(line)
+    outlines = index.get("outline") or {}
+    if outlines:  # newer index: whole projects, most relevant first, so facts can link to anything in them
+        ranked = sorted(outlines, key=lambda slug: -sum(w in f"{slug} {' '.join(outlines[slug])}".lower() for w in words))
+        shown, total = {}, 0
+        for slug in ranked:
+            size = sum(len(x) for x in outlines[slug])
+            if shown and total + size > MAX_OUTLINE_CHARS:
+                break
+            shown[slug] = outlines[slug][: max(1, (MAX_OUTLINE_CHARS - total) // 60)] if size > MAX_OUTLINE_CHARS else outlines[slug]
+            total += sum(len(x) for x in shown[slug])
+        return {
+            "status": "success",
+            "projects": [f"{slug}: {title}" for slug, title in index["projects"]] or ["(none yet)"],
+            "topics": {slug: (index.get("topics") or {}).get(slug, []) for slug in shown},
+            "existing_facts": {slug: lines_ for slug, lines_ in shown.items()} or {"(none yet)": []},
+            "existing_facts_note": ("Every fact of the projects most related to the topic (others: only their name). "
+                                    "Format: id | type | topic | text | links. Link new facts to these ids, reuse "
+                                    "these topic names, and edit or remove facts by id."),
+        }
     return {
         "status": "success",
         "projects": [f"{slug}: {title}" for slug, title in index["projects"]] or ["(none yet)"],
@@ -149,13 +170,21 @@ def vault_context(about: str) -> dict:
 def okf_vault_context(
     about: str = Field(description="A few words naming what the conversation covered, e.g. 'UCL tech societies committee roles'."),
 ) -> dict:
-    """What the user's OKF knowledge base already holds: projects, notes, and the existing facts most related to
-    `about`. Call this once before capture_conversation so you can reuse projects and notes, avoid repeating facts,
-    and update or remove existing facts by id."""
+    """What the user's OKF knowledge base already holds: projects, their topics, and every fact of the projects
+    most related to `about`. Call this once before capture_conversation so you can reuse projects and topics, link
+    new facts to existing ones, avoid repeating facts, and update or remove existing facts by id."""
     return vault_context(about)
 
 
 # ---------------- saving ----------------
+
+class CaptureLink(BaseModel):
+    rel: Literal["so", "because", "but", "instead", "replaces"] = Field(description=(
+        "how THIS fact relates to `to`. so: this follows from it. because: this is a reason for it. but: this is a "
+        "caveat, risk or tension for it. instead: this is an alternative that was considered and rejected in favour "
+        "of it. replaces: this supersedes it (a change of mind; the old fact stays as the rejected alternative)"))
+    to: str = Field(description="the other fact: its `ref` in this capture, or an existing fact id from okf_vault_context")
+
 
 class CaptureFact(BaseModel):
     text: str | None = Field(None, description=(
@@ -180,16 +209,23 @@ class CaptureFact(BaseModel):
     when: str | None = Field(None, description="tasks: check-from date YYYY, YYYY-MM, YYYY-MM-DD or YYYY-spring/summer/autumn/winter")
     waiting_for: str | None = Field(None, description="tasks: the event being waited for, if no date is known")
     priority: Literal["high", "medium", "low"] | None = None
+    type: Literal["goal", "observation", "decision", "question", "detail"] | None = Field(None, description=(
+        "goal: a goal, constraint, preference or commitment. observation: something noticed, learned or found true "
+        "that the thinking builds on. decision: something chosen. question: still open. detail: plain reference "
+        "information (names, prices, dates, places). Not needed for tasks"))
+    ref: str | None = Field(None, description="short label (e.g. 'a1') so other facts in this capture can link to this one")
+    links: list[CaptureLink] = Field(default_factory=list, description=(
+        "the reasoning: link a fact to the fact it follows from, explains, qualifies, was rejected for or replaces. "
+        "Observations are usually the roots: what follows from one links to it with `so`"))
 
 
 class CaptureTopic(BaseModel):
-    topic: str = Field(description="Short, specific heading for this group of facts (1-5 words), e.g. 'ARC Computing Club'.")
+    topic: str = Field(description=(
+        "Short, specific heading for this group of facts (1-5 words), e.g. 'ARC Computing Club'. It becomes a section "
+        "of the project's document: reuse an existing topic name from okf_vault_context when it fits."))
     project: str = Field(description="kebab-case project slug: an existing one from okf_vault_context, or a new one")
     project_title: str | None = Field(None, description="human title, only when the project is new")
-    notes: list[str] = Field(description=(
-        "1-2 note paths (lowercase kebab-case, no .md) that should present these facts. Reuse existing notes "
-        "where they fit. A project has a few substantial notes (usually 3-5, e.g. <area>/<project>/overview, "
-        ".../opportunities, .../tactics, .../timeline), not one per topic and not everything in one note."))
+    notes: list[str] = Field(default_factory=list, description="no longer used; leave empty")
     facts: list[CaptureFact]
 
 
@@ -201,7 +237,8 @@ def _flatten(topics: list[CaptureTopic]) -> list[dict]:
                 "op": f.op, "project": t.project, "project_title": t.project_title, "block_id": f.fact_id,
                 "text": f.text, "task": f.task, "when": f.when, "trigger": f.waiting_for, "priority": f.priority,
                 "docs": t.notes, "group": t.topic, "headline": f.headline, "kind": f.kind, "basis": "inferred" if f.inferred else "stated",
-                "review": f.review,
+                "review": f.review, "type": f.type, "ref": f.ref,
+                "links": [link.model_dump() for link in f.links],
                 "why": "from the conversation", "confidence": "high",
             })
     return out
@@ -232,7 +269,10 @@ def capture_conversation(
         "so it must be complete and in depth, NOT a summary: every fact, name, number, price, date and deadline; "
         "every decision AND its reasons; options considered and why they were rejected; constraints and "
         "preferences; insights, explanations and how ideas connect; plans and tasks with their timing or the event "
-        "they wait for; and open questions. One claim per fact (split lists); a reason may be its own fact. Keep "
+        "they wait for; and open questions. Capture where the thinking ended up, not the route: drop misunderstandings, "
+        "corrections, rephrasings and abandoned tangents, and keep an alternative only if it was seriously considered "
+        "(as its own fact, linked with `instead`). One claim per fact (split lists); a reason is its own fact, linked "
+        "to what it explains, so the reasoning survives. Keep "
         "qualifiers exactly ('about March to early June'). Write impersonally: never refer to the user (no 'I', 'my', 'the user', "
         "'he', 'she'); use passive or impersonal forms ('Desks must be moved to create space', 'Strangers cannot be "
         "approached cold', 'Low-commitment societies are preferred first'), labels for goals and decisions ('Goal: ...', "
@@ -253,7 +293,8 @@ def capture_conversation(
     conversation"). First call okf_vault_context, then call this once with the facts grouped by topic. You curate:
     mark each fact `review` true or false. Facts you mark false are added automatically; the rest (and every task or
     change to an existing fact) are reviewed by the user.
-    Readable notes are written from the facts afterwards, so be thorough: detail that is left out cannot be recovered.
+    Each project's document is built from these facts and their links (no rewriting), so be thorough and link the
+    reasoning: detail or connections left out cannot be recovered.
 
     Keep this work out of the main chat when you can: if you can start a subagent that inherits this
     conversation (e.g. Claude Code's Agent tool with subagent_type "fork"), do not call these tools yourself.
